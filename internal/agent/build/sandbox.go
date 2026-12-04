@@ -18,8 +18,8 @@ import (
 // The BuildKit sandbox (docs/SPEC.md 8.2 step 8): buildx builder "5050",
 // docker-container driver, pinned BuildKit image, on the 5050-build bridge,
 // buildkitd --oci-worker-net=bridge so RUN steps never use the host
-// network, no network.host entitlement, GC at 20 GB, capped at 50% of host
-// memory and cpus-1 CPUs. The firewall (internal/agent/netw) drops traffic
+// network, no network.host entitlement, GC at 20 GB, capped at 25% of host
+// memory and half the CPUs at a low CPU weight. The firewall (internal/agent/netw) drops traffic
 // from the bridge to every host address, the mesh and 169.254.169.254,
 // except the registry on the gateway port 5000.
 
@@ -28,6 +28,9 @@ const (
 	cpuPeriod     = 100000
 	registryPort  = "5000"
 	stateFileName = "builder.state"
+	// builderCPUShares is the builder's CPU weight; app containers keep
+	// Docker's default of 1024.
+	builderCPUShares = 128
 )
 
 // engine is the slice of the Docker Engine API the sandbox needs.
@@ -160,14 +163,22 @@ func (b *builder) createArgv(image, netName, cfgPath string, cpus int, mem int64
 		"--driver-opt", "network=" + netName,
 		"--driver-opt", "restart-policy=unless-stopped",
 	}
+	// Builds share the host with production. A Rust release build at
+	// cpus-1 CPUs and half the memory pushed a single 8-CPU host to load 176
+	// and 81% iowait and took every app offline for 11 minutes, so the
+	// builder gets a quarter of the memory (no swap), half the CPUs and a
+	// low CPU weight: apps always win contention. Disk is deliberately not
+	// throttled with io.max: throttled writeback from the builder blocked
+	// the whole host's page cache and froze it (docs/SPEC.md 8.2).
 	if mem > 0 {
-		half := strconv.FormatInt(mem/2, 10)
-		args = append(args, "--driver-opt", "memory="+half, "--driver-opt", "memory-swap="+half)
+		quarter := strconv.FormatInt(mem/4, 10)
+		args = append(args, "--driver-opt", "memory="+quarter, "--driver-opt", "memory-swap="+quarter)
 	}
 	if cpus > 0 {
 		args = append(args,
 			"--driver-opt", "cpu-period="+strconv.Itoa(cpuPeriod),
-			"--driver-opt", "cpu-quota="+strconv.Itoa(max(1, cpus-1)*cpuPeriod),
+			"--driver-opt", "cpu-quota="+strconv.Itoa(max(1, cpus/2)*cpuPeriod),
+			"--driver-opt", "cpu-shares="+strconv.Itoa(builderCPUShares),
 		)
 	}
 	// Explicit flags replace buildx's older defaults. buildx 0.27 and newer

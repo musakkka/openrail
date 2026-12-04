@@ -6,6 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/musakkka/openrail/internal/agent/core/logstore"
@@ -38,18 +42,55 @@ func (a *Agent) startBuild(ctx context.Context, job proto.BuildJob) {
 	}
 	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	a.builds[job.BuildID] = cancel
+	a.saveInflightLocked()
 	a.mu.Unlock()
 
 	go func() {
 		defer func() {
 			a.mu.Lock()
 			delete(a.builds, job.BuildID)
+			a.saveInflightLocked()
 			a.mu.Unlock()
 			cancel()
 		}()
 		res := a.runBuild(bctx, job, host, timeout)
 		a.sendDurable(proto.TBuildResult, "", res)
 	}()
+}
+
+// interruptedDiagnosis is the result of a build the agent lost to a restart.
+const interruptedDiagnosis = "The build was interrupted because the host or its agent restarted. Redeploy to retry."
+
+func (a *Agent) inflightPath() string {
+	return filepath.Join(a.o.DataDir, "agent", "builds.inflight")
+}
+
+// saveInflightLocked records the running build ids, so a restart (a host
+// reboot kills builds with everything else) can report them as failed
+// instead of leaving the deployment in BUILDING until its timeout.
+func (a *Agent) saveInflightLocked() {
+	ids := make([]string, 0, len(a.builds))
+	for id := range a.builds {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	if err := writeAtomic(a.inflightPath(), []byte(strings.Join(ids, "\n")), 0o600); err != nil {
+		a.log.Warn("could not record running builds", "err", err)
+	}
+}
+
+// reportInterruptedBuilds sends a failed result for every build that was
+// running when the agent last stopped. The outbox delivers it after hello.
+func (a *Agent) reportInterruptedBuilds() {
+	b, err := os.ReadFile(a.inflightPath())
+	if err != nil {
+		return
+	}
+	for _, id := range strings.Fields(string(b)) {
+		a.log.Warn("a build was interrupted by a restart", "build", id)
+		a.sendDurable(proto.TBuildResult, "", proto.BuildResult{BuildID: id, Diagnosis: interruptedDiagnosis})
+	}
+	_ = os.Remove(a.inflightPath())
 }
 
 func (a *Agent) runBuild(ctx context.Context, job proto.BuildJob, host proto.HostConfig, timeout time.Duration) proto.BuildResult {

@@ -262,6 +262,72 @@ func TestCrashedContainerIsLeftToDockerRestartPolicy(t *testing.T) {
 	}
 }
 
+// A service that started before its database (after a host reboot) used up
+// Docker's quick retries and stayed crashed until someone redeployed it.
+// The agent now starts it again after a slow backoff.
+func TestCrashedReplicaIsRetriedSlowly(t *testing.T) {
+	ta := newTestAgent(t)
+	ta.t.crashRetryMin = 40 * time.Millisecond
+	ta.t.crashRetryMax = 80 * time.Millisecond
+	ta.t.crashRetryReset = time.Hour
+	ta.eng.AddImage(testImage, engine.ImageConfig{})
+	s := ta.attach()
+	c := collect(s)
+	ta.deliver(s, baseState(1, worker("rep_1")))
+	waitFor(t, "running", func() bool { ct, ok := ta.eng.Container("5050-rep_1"); return ok && ct.Running() })
+	go ta.eventLoop(ta.ctx)
+	time.Sleep(20 * time.Millisecond) // subscribed
+	ta.eng.SetRestartCount("5050-rep_1", 3)
+	ta.eng.ExitContainer("5050-rep_1", 1, false)
+	waitFor(t, "crashed", func() bool { st, ok := c.lastStatus(t, "rep_1"); return ok && st.State == "crashed" })
+
+	// Not before the backoff.
+	ta.eng.ResetCalls()
+	ta.reconcileCurrent(context.Background())
+	time.Sleep(10 * time.Millisecond)
+	for _, call := range ta.eng.CallsSnapshot() {
+		if strings.HasPrefix(call, "start ") {
+			t.Fatalf("restarted before the backoff: %v", ta.eng.CallsSnapshot())
+		}
+	}
+	// After it.
+	time.Sleep(50 * time.Millisecond)
+	ta.reconcileCurrent(context.Background())
+	waitFor(t, "started again", func() bool { ct, ok := ta.eng.Container("5050-rep_1"); return ok && ct.Running() })
+	ta.mu.Lock()
+	n := ta.replicas["rep_1"].crashRetries
+	ta.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("crashRetries = %d, want 1", n)
+	}
+}
+
+func TestNeverPolicyIsNotRetried(t *testing.T) {
+	ta := newTestAgent(t)
+	ta.t.crashRetryMin = time.Millisecond
+	ta.t.crashRetryMax = time.Millisecond
+	ta.eng.AddImage(testImage, engine.ImageConfig{})
+	s := ta.attach()
+	c := collect(s)
+	w := worker("rep_1")
+	w.Restart = proto.RestartPolicy{Policy: "never"}
+	ta.deliver(s, baseState(1, w))
+	waitFor(t, "running", func() bool { ct, ok := ta.eng.Container("5050-rep_1"); return ok && ct.Running() })
+	go ta.eventLoop(ta.ctx)
+	time.Sleep(20 * time.Millisecond)
+	ta.eng.ExitContainer("5050-rep_1", 1, false)
+	waitFor(t, "crashed", func() bool { st, ok := c.lastStatus(t, "rep_1"); return ok && st.State == "crashed" })
+	time.Sleep(10 * time.Millisecond)
+	ta.eng.ResetCalls()
+	ta.reconcileCurrent(context.Background())
+	time.Sleep(20 * time.Millisecond)
+	for _, call := range ta.eng.CallsSnapshot() {
+		if strings.HasPrefix(call, "start ") {
+			t.Fatalf("a never policy was retried: %v", ta.eng.CallsSnapshot())
+		}
+	}
+}
+
 func TestBootFromCacheAppliesNetworkingWithoutRemovals(t *testing.T) {
 	dir := t.TempDir()
 	key := []byte("0123456789abcdef0123456789abcdef")
@@ -439,5 +505,33 @@ func TestInfraEnsuredPerRole(t *testing.T) {
 	ta.ensureInfra(context.Background(), &ds)
 	if !slices.Equal(ta.bld.ensured, []string{"bk:1", "bk:2"}) {
 		t.Fatalf("a changed pin must re-ensure the builder: %v", ta.bld.ensured)
+	}
+}
+
+// A host reboot killed a build; the control plane waited out the 30-minute
+// build timeout for a result. The restarted agent now reports it failed.
+func TestBuildLostToRestartIsReportedFailed(t *testing.T) {
+	dir := t.TempDir()
+	key := []byte("0123456789abcdef0123456789abcdef")
+	first := newTestAgentIn(t, dir, engine.NewFake(), key)
+	first.mu.Lock()
+	first.builds["dep_b1"] = func() {}
+	first.saveInflightLocked()
+	first.mu.Unlock()
+
+	second := newTestAgentIn(t, dir, engine.NewFake(), key)
+	s := second.attach()
+	c := collect(s)
+	second.reportInterruptedBuilds()
+	waitFor(t, "build result", func() bool { return len(c.of(proto.TBuildResult)) == 1 })
+	res := decodeAs[proto.BuildResult](t, c.of(proto.TBuildResult)[0])
+	if res.BuildID != "dep_b1" || res.OK || res.Diagnosis != interruptedDiagnosis {
+		t.Fatalf("result = %+v", res)
+	}
+	// Reported once, not after every restart.
+	second.reportInterruptedBuilds()
+	time.Sleep(10 * time.Millisecond)
+	if n := len(c.of(proto.TBuildResult)); n != 1 {
+		t.Fatalf("results = %d, want 1", n)
 	}
 }

@@ -132,7 +132,7 @@ func (o *Orchestrator) HostMessage(ctx context.Context, hostID string, env proto
 			if !o.isBuildHost(ctx, res.BuildID, hostID) {
 				o.log.Warn("refused a build result from a host the build was not sent to", "build", res.BuildID, "host", hostID)
 			} else if !o.deliverBuild(res) {
-				o.log.Info("build result nobody waits for", "build", res.BuildID, "host", hostID)
+				o.orphanBuildResult(ctx, res, hostID)
 			}
 		}
 	case proto.TJobLog:
@@ -242,6 +242,9 @@ func (o *Orchestrator) afterHealthChange(ctx context.Context, r repRow, st proto
 	if err != nil || !d.Active {
 		return
 	}
+	if d.Status == api.DepCrashed && (st.State == "running" || st.State == "healthy") {
+		o.recoverIfAllUp(ctx, d)
+	}
 	switch st.State {
 	case "crashed":
 		if d.Status == api.DepSuccess && r.Desired == desiredRunning {
@@ -282,6 +285,43 @@ func (o *Orchestrator) afterHealthChange(ctx context.Context, r repRow, st proto
 			o.activity(ctx, d.EnvID, d.ServiceID, "alert", "Replica "+shortID(r.ID)+" failed its health checks and left the routes", "", d.ID, "")
 		}
 	}
+}
+
+// orphanBuildResult handles a result nobody waits for. A failed one still
+// ends a deployment stuck in BUILDING: an agent that restarted mid-build
+// (a host reboot) reports the build interrupted, and that may arrive
+// before the control plane, restarting on the same host, waits for it.
+func (o *Orchestrator) orphanBuildResult(ctx context.Context, res proto.BuildResult, hostID string) {
+	if res.OK {
+		o.log.Info("build result nobody waits for", "build", res.BuildID, "host", hostID)
+		return
+	}
+	d, err := o.loadDep(ctx, o.db, res.BuildID)
+	if err != nil || d.Status != api.DepBuilding {
+		return
+	}
+	o.finish(ctx, &d, api.DepFailed, firstNonEmpty(res.Diagnosis, "The build failed. Check the build logs for the error."))
+}
+
+// recoverIfAllUp returns a crashed deployment to SUCCESS once every replica
+// it wants running is up again, for example after the agent's slow crash
+// retry started an app whose database was not ready after a reboot (9.8).
+func (o *Orchestrator) recoverIfAllUp(ctx context.Context, d depRow) {
+	reps, err := o.queryReps(ctx, `deployment_id = ? AND desired = 'running'`, d.ID)
+	if err != nil || len(reps) == 0 {
+		return
+	}
+	for _, r := range reps {
+		if r.State != "running" && r.State != "healthy" {
+			return
+		}
+	}
+	d.Status, d.Diagnosis = api.DepSuccess, ""
+	if err := o.saveDep(ctx, &d); err != nil {
+		o.log.Warn("save recovered deployment", "err", err)
+		return
+	}
+	o.activity(ctx, d.EnvID, d.ServiceID, "deployment", "Deployment "+shortID(d.ID)+" recovered: the app is running again", "", d.ID, "")
 }
 
 func nonNilInts(x []int) []int {
