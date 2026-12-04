@@ -1596,6 +1596,9 @@ func (o *Orchestrator) resumeBuild(ctx context.Context, d depRow) {
 		delete(o.buildWait, d.ID)
 		o.mu.Unlock()
 	}()
+	if cur, err := o.loadDep(ctx, o.db, d.ID); err == nil && cur.Status != api.DepBuilding {
+		return // the build host already reported it interrupted (handleBuildResult)
+	}
 	limit := 30*time.Minute + o.t.BuildGrace
 	if d.Config.Build.TimeoutMin > 0 {
 		limit = time.Duration(d.Config.Build.TimeoutMin)*time.Minute + o.t.BuildGrace

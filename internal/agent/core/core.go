@@ -102,29 +102,36 @@ type tuning struct {
 	outboxTTL      time.Duration
 	logBatch       time.Duration
 	execKeep       time.Duration
+	// Slow retries of crashed replicas (see crashRetryDue).
+	crashRetryMin   time.Duration
+	crashRetryMax   time.Duration
+	crashRetryReset time.Duration
 }
 
 func defaultTuning() tuning {
 	return tuning{
-		unit:           time.Second,
-		reconcileEvery: 30 * time.Second,
-		metricsEvery:   30 * time.Second,
-		tailEvery:      10 * time.Second,
-		janitorEvery:   time.Minute,
-		retentionEvery: time.Hour,
-		probeEvery:     60 * time.Second,
-		volumeEvery:    5 * time.Minute,
-		helloTimeout:   30 * time.Second,
-		pingEvery:      20 * time.Second,
-		pingTimeout:    40 * time.Second,
-		backoffMin:     time.Second,
-		backoffMax:     30 * time.Second,
-		refusedWait:    time.Minute,
-		revokedWait:    10 * time.Minute,
-		ballastBytes:   1 << 30,
-		outboxTTL:      time.Hour,
-		logBatch:       250 * time.Millisecond,
-		execKeep:       10 * time.Minute,
+		crashRetryMin:   time.Minute,
+		crashRetryMax:   15 * time.Minute,
+		crashRetryReset: 10 * time.Minute,
+		unit:            time.Second,
+		reconcileEvery:  30 * time.Second,
+		metricsEvery:    30 * time.Second,
+		tailEvery:       10 * time.Second,
+		janitorEvery:    time.Minute,
+		retentionEvery:  time.Hour,
+		probeEvery:      60 * time.Second,
+		volumeEvery:     5 * time.Minute,
+		helloTimeout:    30 * time.Second,
+		pingEvery:       20 * time.Second,
+		pingTimeout:     40 * time.Second,
+		backoffMin:      time.Second,
+		backoffMax:      30 * time.Second,
+		refusedWait:     time.Minute,
+		revokedWait:     10 * time.Minute,
+		ballastBytes:    1 << 30,
+		outboxTTL:       time.Hour,
+		logBatch:        250 * time.Millisecond,
+		execKeep:        10 * time.Minute,
 	}
 }
 
@@ -296,6 +303,7 @@ func (a *Agent) run(ctx context.Context) error {
 		a.log.Warn("Docker is not reachable yet; the agent keeps trying", "err", err)
 	}
 	a.bootFromCache(ctx)
+	a.reportInterruptedBuilds()
 
 	var wg sync.WaitGroup
 	loops := []func(context.Context){

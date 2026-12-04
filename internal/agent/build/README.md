@@ -52,8 +52,10 @@ cancel the solve inside BuildKit, and SIGKILL after 2 seconds.
 the pinned BuildKit image, on the `5050-build` bridge (`Network.BuildNetwork`
 creates it with its firewall rules), buildkitd `--oci-worker-net=bridge` so
 `RUN` steps never share the host network, no `network.host` entitlement (a
-`RUN --network=host` step fails), GC at 20 GB, memory capped at half the host
-and CPU at `cpus-1`. It writes `buildkitd.toml` with plain HTTP to the
+`RUN --network=host` step fails), GC at 20 GB, memory capped at a quarter of the host
+(no swap), CPU at half the host's CPUs with a CPU weight of 128 (apps keep
+1024), and no disk throttle (an `io.max` limit on the builder froze a
+production host once: throttled writeback blocks the shared page cache). It writes `buildkitd.toml` with plain HTTP to the
 registry on the build network gateway and an optional Docker Hub mirror. It is
 idempotent: a builder with the same image and settings is left running.
 

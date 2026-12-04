@@ -182,7 +182,7 @@ how. "WP" is the owning work package for the server side; the WP8 sub-packages o
 | `5050-net-restore` | every host | oneshot unit, `Before=docker.service` | nothing; restores firewall chains and `wg5050` from the cached desired state at boot (8.4) |
 | Caddy (`caddy:2.10.x`, container, host network, started with `--resume`) | hosts with role `ingress` | managed by the agent, `OOMScoreAdjust=-800` | `:80`, `:443`; admin API on the unix socket `/var/lib/5050/caddy/admin.sock` (root, 0600), never on TCP |
 | Registry (`registry:2.8.x` or `3.0.x`, container) | control host | managed by the agent | `127.0.0.1:5000` and `<mesh ip>:5000`, htpasswd auth with a push user (build hosts) and a pull-only user (all hosts) |
-| BuildKit (buildx `docker-container` driver, `moby/buildkit:v0.2x.y`) | hosts with role `build` | managed by the agent, capped at 50% of host memory and `cpus-1` CPUs | nothing; RUN steps use a bridge network, never the host network (8.2) |
+| BuildKit (buildx `docker-container` driver, `moby/buildkit:v0.2x.y`) | hosts with role `build` | managed by the agent, capped at 25% of host memory and half the CPUs at CPU weight 128, never an `io.max` disk limit | nothing; RUN steps use a bridge network, never the host network (8.2) |
 | WireGuard `wg5050` | every host when there are 2+ hosts | kernel module via netlink | UDP 51820 (only peers) |
 | TCP proxy (in the agent) | ingress hosts | the agent | 20000-29999, only allocated ports |
 | Litestream (pinned binary, child of `5050d`) | control host, when a bucket is set | `5050d` | nothing; streams `state.db` WAL to the bucket (9.17) |
@@ -913,7 +913,7 @@ Implements `agentapi.Builder`.
    `moby/buildkit` image ships the `buildkit-cni-bridge`, `-loopback` and `-host-local` plugins the
    bridge provider looks up, so bridge mode works inside the docker-container driver, which runs
    buildkitd privileged) and no `network.host` entitlement, GC keep 20 GB, container capped at
-   50% of host memory and `cpus-1` CPUs) if missing or on a different image. `5050-build` is a
+   25% of host memory and half the CPUs at CPU weight 128) if missing or on a different image. `5050-build` is a
    Docker bridge the agent creates; the firewall (8.4) drops traffic from it to every host address
    (including the Caddy admin socket's absent TCP port, the registry's loopback port and the mesh)
    and to `169.254.169.254`, except the registry on the build network gateway port 5000 with the
@@ -1322,7 +1322,12 @@ attrs   := level, service, replica, deployment, stream, and any parsed JSON fiel
 `on_failure` (default, max 10) and `always` map to Docker restart policies `on-failure:N` and
 `unless-stopped`, so containers restart even while the agent is down. `never` maps to `no`. The
 agent counts restarts from Docker events; when `on_failure` is exhausted the replica reports
-`crashed` and the deployment becomes `CRASHED`, with webhooks `deployment.crashed`. OOM kills report
+`crashed` and the deployment becomes `CRASHED`, with webhooks `deployment.crashed`. Docker spends
+its retries in about 100 seconds, less than a database takes to recover after a host reboot, so
+the agent then starts a crashed `on_failure` replica again itself after 1, 2, 4 and 8 minutes and
+every 15 minutes after that (a log line says so); the count resets after 10 minutes of running.
+When every replica the deployment wants running is up again it returns to `SUCCESS` and the
+activity feed says it recovered. `never` is never retried. OOM kills report
 `oomKilled` and the diagnosis "Out of memory at X MB (limit)".
 
 ### 9.9 Cron (WP2b schedules, WP3 runs)

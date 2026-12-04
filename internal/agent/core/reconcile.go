@@ -44,6 +44,9 @@ type replica struct {
 	// localUnhealthy is the health checker's view, used for upstreams while
 	// the control plane is unreachable.
 	localUnhealthy bool
+	// crashRetries counts the agent's slow retries of a replica Docker's
+	// restart policy gave up on; reset once a run lasts crashRetryReset.
+	crashRetries int
 }
 
 func (a *Agent) createSem() chan struct{} {
@@ -276,6 +279,10 @@ func (a *Agent) reconcileReplicas(ctx context.Context, ds *proto.DesiredState, a
 		case !c.Running():
 			if a.shouldStart(r, c) {
 				a.goStart(ctx, r, c)
+			} else if n, ok := a.crashRetryDue(r, c); ok {
+				a.log.Info("starting a crashed replica again", "replica", s.ID, "retry", n)
+				a.systemLine(r, logstore.LevelWarn, fmt.Sprintf("Starting the app again after it crashed (automatic retry %d). A database or other service it needs may not have been ready.", n))
+				a.goStart(ctx, r, c)
 			} else {
 				a.observe(r, c)
 			}
@@ -333,6 +340,33 @@ func (a *Agent) shouldStart(r *replica, c engine.Container) bool {
 	return false
 }
 
+// crashRetryDue reports whether a replica that Docker's restart policy gave
+// up on is due for one of the agent's slow retries, and counts it. Docker's
+// on-failure retries are spent within about 100 seconds, which is shorter
+// than a database takes to recover after a host reboot; without this a
+// service that started before its database stayed crashed until someone
+// redeployed it. The wait doubles from crashRetryMin to crashRetryMax. A
+// "never" restart policy is respected.
+func (a *Agent) crashRetryDue(r *replica, c engine.Container) (int, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.status.State != "crashed" || r.spec.Restart.Policy == "never" || r.stoppedByAgent {
+		return 0, false
+	}
+	if c.ExitCode == 0 || c.FinishedAt.IsZero() || a.t.crashRetryMin <= 0 {
+		return 0, false
+	}
+	wait := a.t.crashRetryMin << min(r.crashRetries, 10)
+	if wait > a.t.crashRetryMax || wait <= 0 {
+		wait = a.t.crashRetryMax
+	}
+	if time.Since(c.FinishedAt) < wait {
+		return 0, false
+	}
+	r.crashRetries++
+	return r.crashRetries, true
+}
+
 // observe brings the agent's view of a replica in line with its container:
 // for a running container it attaches the log follower and health checker
 // (after an agent restart); for a stopped one it records the final state.
@@ -340,6 +374,9 @@ func (a *Agent) observe(r *replica, c engine.Container) {
 	a.mu.Lock()
 	r.cid = c.ID
 	needFollow := c.Running() && !c.StartedAt.Equal(r.followStarted)
+	if c.Running() && r.crashRetries > 0 && time.Since(c.StartedAt) >= a.t.crashRetryReset {
+		r.crashRetries = 0
+	}
 	a.mu.Unlock()
 	if needFollow {
 		a.startFollowers(r, c)
